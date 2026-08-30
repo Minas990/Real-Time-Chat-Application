@@ -34,10 +34,47 @@ services:
             - pg_data:/var/lib/postgresql/data
         networks:
             - backend
+    redis: 
+        image: redis:7.2-alpine
+        container_name: redis-pubsub
+        ports:
+            - "6379:6379"
+        volumes:
+            - redis_data:/data
+        networks:
+            - backend
+    dynamodb:
+        image: amazon/dynamodb-local:latest
+        container_name: dynamodb
+        user: root
+        ports:
+        - "8000:8000"
+        # Enable file persistence and share DB across all local AWS credentials
+        command: "-jar DynamoDBLocal.jar -sharedDb -dbPath /home/dynamodblocal/data"
+        working_dir: /home/dynamodblocal
+        volumes:
+        - d_db_data:/home/dynamodblocal/data
 
+    sqs:
+        image: softwaremill/elasticmq-native:latest
+        container_name: local_sqs
+        ports:
+        - "9324:9324" # SQS API
+        - "9325:9325" # UI Dashboard
+        command: >
+            -Dnode-address.host=localhost
+            -Dnode-address.port=9324
+            -Dqueues.notification-queue.defaultVisibilityTimeout=40s
+            -Dqueues.notification-queue.delay=0s
+            -Dqueues.notification-queue.receiveMessageWait=10s
+            -Dqueues.chat-queue.defaultVisibilityTimeout=40s
+            -Dqueues.chat-queue.delay=0s
+            -Dqueues.chat-queue.receiveMessageWait=10s
 # --- volumes ---
 volumes:
     pg_data:
+    redis_data:
+    d_db_data:
 
 # --- network ---
 networks:
