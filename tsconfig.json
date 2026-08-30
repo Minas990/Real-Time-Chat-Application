@@ -21,6 +21,13 @@
     "noImplicitAny": false,
     "strictBindCallApply": false,
     "noFallthroughCasesInSwitch": false,
-    
+    "paths": {
+      "@app/libs": [
+        "libs/libs/src"
+      ],
+      "@app/libs/*": [
+        "libs/libs/src/*"
+      ]
+    }
   }
 }
