@@ -1,10 +1,16 @@
 import { Module } from '@nestjs/common';
-import { NotificationsController } from './notifications.controller';
 import { NotificationsService } from './notifications.service';
+import { ConfigModule } from '@nestjs/config';
+import { SqsModule } from '@app/lib';
 
 @Module({
-  imports: [],
-  controllers: [NotificationsController],
+  imports: [ConfigModule.forRoot({
+    isGlobal:true,
+    envFilePath:['.env','./apps/notifications/.env'],
+  }),
+  SqsModule.registerConsumer()
+],
+  controllers: [],
   providers: [NotificationsService],
 })
 export class NotificationsModule {}
