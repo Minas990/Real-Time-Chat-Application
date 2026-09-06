@@ -1,0 +1,41 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: chatty
+  name: sqs
+spec:
+  selector:
+    matchLabels:
+      app: sqs
+  template:
+    metadata:
+      labels:
+        app: sqs
+    spec:
+      containers:
+        - name: sqs
+          image: softwaremill/elasticmq-native:latest
+          imagePullPolicy: Never
+          args:
+            - "-Dnode-address.host=0.0.0.0"
+            - "-Dnode-address.port=9324"
+            - "-Dqueues.notification-queue.defaultVisibilityTimeout=40s"
+            - "-Dqueues.notification-queue.delay=0s"
+            - "-Dqueues.notification-queue.receiveMessageWait=10s"
+            - "-Dqueues.chat-queue.defaultVisibilityTimeout=40s"
+            - "-Dqueues.chat-queue.delay=0s"
+            - "-Dqueues.chat-queue.receiveMessageWait=10s"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sqs
+  namespace: chatty
+spec:
+  type: ClusterIP
+  selector:
+    app: sqs
+  ports:
+    - name: api
+      port: 9324
+      targetPort: 9324

@@ -1,0 +1,85 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: chatty
+  name: users
+spec:
+  selector:
+    matchLabels:
+      app: users
+  template:
+    metadata:
+      labels:
+        app: users
+    spec:
+      containers:
+        - name: users
+          image: users:latest
+          imagePullPolicy: Never
+          envFrom:
+            - configMapRef:
+                name: user-config
+            - configMapRef:
+                name: shared-config
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: chatty
+  name: chat
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: chat
+  template:
+    metadata:
+      labels:
+        app: chat
+    spec:
+      containers:
+        - name: chat
+          image: chat:latest
+          imagePullPolicy: Never
+          envFrom:
+            - configMapRef:
+                name: chat-config
+            - configMapRef:
+                name: shared-config
+          env:
+            - name: DB_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: POSTGRES_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-secret
+                  key: POSTGRES_PASSWORD
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: chatty
+  name: notifications
+spec:
+  selector:
+    matchLabels:
+      app: notifications
+  template:
+    metadata:
+      labels:
+        app: notifications
+    spec:
+      containers:
+        - name: notifications
+          image: notifications:latest
+          imagePullPolicy: Never
+          envFrom:
+            - configMapRef:
+                name: notification-config
+            - configMapRef:
+                name: shared-config
+            - secretRef:
+                name: smtp-secret

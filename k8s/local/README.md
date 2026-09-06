@@ -1,0 +1,1 @@
+run it with minikube or docker desktop 
