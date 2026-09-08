@@ -1,0 +1,53 @@
+{{- $region := .Values.aws.region }}
+{{- $account := required "aws.accountId is required" .Values.aws.accountId }}
+{{- $prefix := .Values.aws.resourcePrefix }}
+{{- $queueBase := printf "https://sqs.%s.amazonaws.com/%s/%s" $region $account $prefix }}
+{{- $chatQueue := printf "%s-chat-queue" $queueBase }}
+{{- $notificationQueue := printf "%s-notification-queue" $queueBase }}
+{{- $redisHost := required "redis.host is required" .Values.redis.host }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shared-config
+  namespace: {{ .Release.Namespace }}
+data:
+  AWS_REGION: {{ $region | quote }}
+  REDIS_HOST: {{ $redisHost | quote }}
+  REDIS_PORT: {{ .Values.redis.port | quote }}
+  REDIS_URL: {{ printf "redis://%s:%v" $redisHost .Values.redis.port | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: users-config
+  namespace: {{ .Release.Namespace }}
+data:
+  AWS_CHAT_QUEUE_NAME: "CHAT_QUEUE"
+  AWS_SQS_NOTIFICATION_QUEUE: "NOTIFICATION_QUEUE"
+  AWS_SQS_QUEUES: {{ dict "NOTIFICATION_QUEUE" $notificationQueue "CHAT_QUEUE" $chatQueue | toJson | quote }}
+  DYNAMODB_USER_TABLE: "Users"
+  PORT: "3001"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: chat-config
+  namespace: {{ .Release.Namespace }}
+data:
+  AWS_SQS_QUEUES: {{ dict "CHAT_QUEUE" $chatQueue | toJson | quote }}
+  DB_HOST: {{ required "database.host is required" .Values.database.host | quote }}
+  DB_NAME: {{ .Values.database.name | quote }}
+  DB_PORT: {{ .Values.database.port | quote }}
+  PORT: "3000"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: notifications-config
+  namespace: {{ .Release.Namespace }}
+data:
+  AWS_SQS_QUEUES: {{ dict "NOTIFICATION_QUEUE" $notificationQueue | toJson | quote }}
+  PORT: "3002"
+  SMTP_FROM: {{ .Values.smtp.from | quote }}
+  SMTP_HOST: {{ .Values.smtp.host | quote }}
+  SMTP_PORT: {{ .Values.smtp.port | quote }}

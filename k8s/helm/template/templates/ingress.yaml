@@ -1,0 +1,22 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ .Release.Name }}-ingress
+  namespace: {{ $.Release.Namespace }}
+spec:
+  ingressClassName: nginx
+  rules:
+    {{- range $servicename, $service := .Values.services }}
+    {{- if $service.ingressable }}
+    - host: {{ $service.ingress.host }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $service.ingress.backend.name }}
+                port:
+                  number: {{ $service.ingress.backend.port.number }}
+    {{- end }}
+    {{- end }}

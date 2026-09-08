@@ -1,0 +1,25 @@
+{{- range $servicename, $service := .Values.services }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $servicename }}
+  namespace: {{ $.Release.Namespace }}
+spec:
+  replicas: {{ default 1 $service.replicaCount | int }}
+  selector:
+    matchLabels:
+      app: {{ $servicename }}
+  template:
+    metadata:
+      labels:
+        app: {{ $servicename }}
+    spec:
+      serviceAccountName: {{ $servicename }}-sa
+      containers:
+        - name: {{ $servicename }}
+          image: "{{ $service.image }}"
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            {{- toYaml $service.envFrom | nindent 12 }}
+---
+{{- end }}

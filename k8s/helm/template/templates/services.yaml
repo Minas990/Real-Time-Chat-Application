@@ -1,0 +1,16 @@
+{{- range $servicename, $service := .Values.services }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $servicename }}
+  namespace: {{ $.Release.Namespace }}
+spec:
+  type: {{ default "ClusterIP" $service.service.type }}
+  selector:
+    app: {{ $servicename }}
+  ports:
+    - name: http
+      port: {{ default 80 $service.service.port | int }}
+      targetPort: {{ default 3000 $service.service.targetPort | int }}
+---
+{{- end }}

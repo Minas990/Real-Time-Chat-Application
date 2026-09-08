@@ -1,0 +1,89 @@
+# Environment-specific values: override in values-dev.yaml (gitignored).
+aws:
+  region: us-east-1
+  accountId: ""
+  resourcePrefix: myapp-dev
+
+redis:
+  host: ""
+  port: 6379
+
+database:
+  host: ""
+  port: 5432
+  name: chat_app
+
+smtp:
+  host: sandbox.smtp.mailtrap.io
+  port: 2525
+  from: no-reply@example.com
+
+services:
+  users:
+
+    replicaCount: 1
+    image: minas0/users:latest
+
+    service:
+      targetPort: 3001
+      type: ClusterIP
+      port: 80
+
+    envFrom:
+      - configMapRef:
+          name: users-config
+      - configMapRef:
+          name: shared-config
+
+    ingressable: true
+    ingress:
+      host: users.local
+      backend:
+        name: users
+        port:
+          number: 80
+  chat:
+
+    replicaCount: 1
+    image: minas0/chat:latest
+
+    service:
+      targetPort: 3000
+      type: ClusterIP
+      port: 80
+
+    envFrom:
+      - configMapRef:
+          name: chat-config
+      - configMapRef:
+          name: shared-config
+      - secretRef:
+          name: chat-secret
+
+    ingressable: true
+    ingress:
+      host: chat.local
+      backend:
+        name: chat
+        port:
+          number: 80
+
+  notifications:
+
+    replicaCount: 1
+    image: minas0/notifications:latest
+
+    service:
+      targetPort: 3002
+      type: ClusterIP
+      port: 80
+
+    envFrom:
+      - configMapRef:
+          name: notifications-config
+      - configMapRef:
+          name: shared-config
+      - secretRef:
+          name: smtp-secret
+
+    ingressable: false
