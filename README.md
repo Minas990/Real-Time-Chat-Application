@@ -11,14 +11,15 @@ This project implements a modern chat backend that supports **real-time communic
 
 ## 🏛️ Proposed Distributed Architecture
 
-The current deployment is a single monolithic NestJS process (EC2 + RDS + S3), which is
-what's documented above. It works, but it inherits the limitation already called out in
-**Known Limitations #1**: WebSocket connections aren't distributed, so scaling past one
-instance means connected clients can miss events delivered to a different node.
+The current deployment on `main` is a single monolithic NestJS process (EC2 + RDS + S3), which is
+what's documented below. Because WebSocket connections live in memory inside a single process,
+scaling past one instance means connected clients can miss events delivered to a different node.
 
 To address that — and the account-deletion consistency problems that come with splitting
 a monolith into services — I designed a target distributed architecture on AWS and
 implemented it fully as Terraform IaC.
+
+> **Distributed Microservices Implementation:** Looking for a working distributed version? Check out the **`distrubuted_mini`** branch for a mini microservices implementation built as a NestJS monorepo (`chat`, `users`, and `notifications` services) using Socket.IO with a Redis adapter, PostgreSQL, DynamoDB, SQS (ElasticMQ locally), Docker Compose, Kubernetes (`k8s/local`), and Helm (`k8s/helm/template`).
 
 **Diagram:** ![`diagrams/architecture.svg`](./diagrams/architecture.svg) · [Lucidchart](https://lucid.app/lucidchart/5a95551c-73b5-4c42-bd41-c158d7b2108f/edit?viewport_loc=-756%2C45%2C3385%2C1667%2C0_0&invitationId=inv_d1e648e6-aa12-4da0-b07c-6867b0d37dc0)
 
@@ -742,18 +743,6 @@ socket.emit('notification-read');
 - `synchronize: true` for development (creates tables automatically)
 - Eager loading on relations for messages and notifications
 - Cascade delete on user relations
-
----
-
-## 🚧 Known Limitations & TODOs
-
-1. **Single Server**: WebSocket connections are not distributed (consider Redis adapter for scaling)
-2. **No Pagination on Friends**: Friends endpoint returns all friend IDs
-3. **Notification Content**: Only stores `contentId`, client must fetch full content
-4. **No Message Editing/Deletion**: Messages are permanent once sent
-5. **No Group Chats**: Only 1-to-1 messaging supported
-6. **No Typing Indicators**: Could be added via WebSocket events
-7. **No Message Attachments**: Only text messages supported
 
 ---
 
