@@ -1,762 +1,406 @@
-# 💬 Real-Time Chat Application - Full Documentation
+# 💬 Real-Time Chat Application — Distributed Microservices (`distrubuted_mini`)
 
-A **real-time chat platform** built with **NestJS**, **PostgreSQL**, and **Socket.IO**
+A **distributed real-time chat platform** built with **NestJS** (monorepo), **Socket.IO**, **PostgreSQL**, **DynamoDB**, **Redis**, and **AWS SQS** (with local **ElasticMQ** and **DynamoDB Local** support).
 
----
-
-## 🚀 Overview
-
-This project implements a modern chat backend that supports **real-time communication** between users with a clean, modular architecture. The application provides a complete social chat experience with user authentication, friend management, real-time messaging, and notifications.
-
-
-## 🏛️ Proposed Distributed Architecture
-
-The current deployment is a single monolithic NestJS process (EC2 + RDS + S3), which is
-what's documented above. It works, but it inherits the limitation already called out in
-**Known Limitations #1**: WebSocket connections aren't distributed, so scaling past one
-instance means connected clients can miss events delivered to a different node.
-
-To address that — and the account-deletion consistency problems that come with splitting
-a monolith into services — I designed a target distributed architecture on AWS and
-implemented it fully as Terraform IaC.
-
-**Diagram:** ![`diagrams/architecture.svg`](./diagrams/architecture.svg) · [Lucidchart](https://lucid.app/lucidchart/5a95551c-73b5-4c42-bd41-c158d7b2108f/edit?viewport_loc=-756%2C45%2C3385%2C1667%2C0_0&invitationId=inv_d1e648e6-aa12-4da0-b07c-6867b0d37dc0)
-
-**Infrastructure as code:** [`terraform/`](./terraform) — see [`terraform/README.md`](./terraform/README.md)
-for the full module breakdown and the reasoning behind every architectural decision
-(JWT revocation strategy, SNS fan-out vs. shared queues, why pub/sub was rejected for
-account-deletion but kept for chat delivery, DynamoDB vs. Postgres split, VPC boundary
-choices, and more).
-
-### What changes, at a glance
-
-| | Current (this repo) | Proposed (Terraform) |
-|---|---|---|
-| Deployment | Single EC2 instance | ALB + Auto Scaling Groups (user-service, chat-service) |
-| WebSocket scaling | Single process, in-memory connection map | Redis pub/sub fan-out across chat-service instances |
-| User data | Postgres `User` table | DynamoDB (`users` table) |
-| Chat data | Postgres (`Message`, `Friend`, `FriendRequest`) | Postgres, unchanged — this stays relational |
-| Account deletion | Synchronous cascade delete (TypeORM) | Synchronous Redis revoke + async SNS→SQS→Lambda fan-out for message cleanup and email |
-| Session revocation | JWT expires naturally (1 hour) | Redis-backed revoked-user flag, checked per-request, enabling near-instant kickout |
-| Email | Nodemailer via SMTP | Brevo API via a dedicated Lambda, SSM Parameter Store for the API key |
-| Media storage | S3 (single prefix) | S3, split into `profile-photos/` and `message-media/` prefixes |
-
-This is a **designed target architecture**, not what's currently deployed — the app
-above runs as-is on the simpler EC2 setup. The Terraform module is a separate,
-self-contained exercise in how this system would need to evolve to solve its own
-documented scaling limitation.
+> **Note:** This documentation covers the **`distrubuted_mini`** branch only.
 
 ---
 
-### ✨ Key Features
+## Table of Contents
 
-- 🔐 **JWT-based Authentication** - Secure login/signup with token-based auth
-- 🔑 **Google OAuth 2.0** - Sign in with Google integration
-- 💬 **Real-time Messaging** - Instant message delivery via Socket.IO
-- 👥 **Friend System** - Send/accept/reject friend requests
-- 🔔 **Real-time Notifications** - Get notified for messages, friend requests, etc.
-- 📧 **Email Verification** - OTP-based email confirmation
-- 🔄 **Password Recovery** - Secure password reset via email
-- 📤 **File Uploads** - Profile photo uploads with AWS S3
-- 🐳 **Docker Support** - Production-ready containerization
-- 📊 **Message Status Tracking** - Sent, Delivered, Read status
+- [Architecture Overview](#architecture-overview)
+- [Project Structure](#project-structure)
+- [Tech Stack](#tech-stack)
+- [Microservices & Shared Library](#microservices--shared-library)
+  - [Chat Service (`apps/chat`)](#chat-service-appschat)
+  - [Users Service (`apps/users`)](#users-service-appsusers)
+  - [Notifications Service (`apps/notifications`)](#notifications-service-appsnotifications)
+  - [Shared Library (`libs/lib`)](#shared-library-libslib)
+- [Event-Driven Workflows (SQS)](#event-driven-workflows-sqs)
+- [Prerequisites](#prerequisites)
+- [Environment Variables](#environment-variables)
+- [Running Locally (Development)](#running-locally-development)
+- [Running on Local Kubernetes (`k8s/local`)](#running-on-local-kubernetes-k8slocal)
+- [Deploying with Helm (`k8s/helm/template`)](#deploying-with-helm-k8shelmtemplate)
+- [Docker Builds](#docker-builds)
+- [Scripts & Testing](#scripts--testing)
+- [Known Branch Notes](#known-branch-notes)
 
 ---
 
-## 📁 Project Structure
+## Architecture Overview
 
+```mermaid
+flowchart LR
+    Client["Client (HTTP / WebSocket)"] --> Ingress["Ingress (nginx)"]
+    Ingress -->|"users.local"| Users["Users Service (:3001)"]
+    Ingress -->|"chat.local"| Chat["Chat Service (:3000, scaled)"]
+
+    Users --> DynamoDB[("DynamoDB (Users)")]
+    Users -->|"deleted_users set"| Redis[("Redis")]
+    Users -->|"USER_CREATED / USER_DELETED"| SQS_Notif[("SQS: notification-queue")]
+    Users -->|"USER_DELETED"| SQS_Chat[("SQS: chat-queue")]
+
+    Chat <-->|"Socket.IO Adapter + deleted_users"| Redis
+    Chat --> Postgres[("PostgreSQL (Message)")]
+    SQS_Chat --> Chat
+
+    SQS_Notif --> Notifications["Notifications Service (:3002)"]
+    Notifications --> SMTP["SMTP Server (e.g. Mailtrap)"]
 ```
-src/
-├── main.ts                 # Application entry point
-├── app.module.ts           # Root module
-├── app.gateway.ts          # WebSocket gateway (Socket.IO)
-├── auth/                   # Authentication module
-│   ├── auth.controller.ts  # Auth endpoints
-│   ├── auth.service.ts     # Auth business logic
-│   ├── decorators/         # Custom decorators (@currentUser, @ROLES)
-│   ├── dto/                # Data transfer objects
-│   ├── guards/             # Auth guards (JWT, Email confirmation)
-│   ├── stratigies/         # Passport strategies (JWT, Google)
-│   └── types/              # Type definitions
-├── user/                   # User management module
-│   ├── user.controller.ts  # User endpoints
-│   ├── user.service.ts     # User business logic
-│   ├── entites/            # User entity
-│   ├── dto/                # User DTOs
-│   ├── guards/             # User guards (IsAdmin)
-│   └── pipes/              # Validation pipes
-├── chat/                   # Chat module
-│   ├── chat.controller.ts  # Chat REST endpoints
-│   ├── chat.service.ts     # Chat business logic
-│   ├── entities/           # Message entity
-│   ├── dto/                # Chat DTOs
-│   ├── guards/             # Chat guards
-│   └── pipes/              # Message pipes
-├── friend/                 # Friend management module
-│   ├── friend.controller.ts
-│   ├── friend.service.ts
-│   └── entities/           # Friend entity
-├── friend-request/         # Friend request module
-│   ├── friend-request.controller.ts
-│   ├── friend-request.service.ts
-│   ├── dto/                # Friend request DTOs
-│   └── entities/           # Friend request entity
-├── notifications/          # Notifications module
-│   ├── notifications.controller.ts
-│   ├── notifications.service.ts
-│   ├── entities/           # Notification entity
-│   └── types/              # Notification types
-├── email/                  # Email service module
-│   ├── email.service.ts    # Nodemailer integration
-│   └── dto/
-├── file-upload/            # File upload module
-│   ├── file-upload.service.ts
-│   └── s3/                 # AWS S3 integration
-├── common/                 # Shared utilities
-│   └── status.ts           # Status enums
-├── filter/                 # Exception filters
-│   └── web-socket.filter.ts
-└── interceptors/           # Response interceptors
-    └── delete-password.interceptor.ts
+
+A visual architecture diagram is also available at [diagrams/architecture.svg](diagrams/architecture.svg).
+
+---
+
+## Project Structure
+
+```text
+.
+├── apps/
+│   ├── chat/                  # Real-time messaging (WebSocket + REST + PostgreSQL + SQS consumer)
+│   │   ├── Dockerfile
+│   │   ├── src/
+│   │   │   ├── messages/      # Message entity, status enum, controller, service
+│   │   │   └── websocket/     # Socket.IO gateway & service (Redis-backed)
+│   │   └── test/
+│   ├── users/                 # User CRUD (DynamoDB + Redis + SQS producer)
+│   │   ├── Dockerfile
+│   │   ├── src/
+│   │   │   ├── dynamodb/      # Global DynamoDBDocumentClient module
+│   │   │   └── user-table.json
+│   │   └── test/
+│   └── notifications/         # Email worker (SQS consumer + Nodemailer SMTP)
+│       ├── Dockerfile
+│       ├── src/
+│       └── test/
+├── libs/
+│   └── lib/                   # Shared @app/lib library (Redis adapter/service, SQS producer/consumer)
+├── k8s/
+│   ├── local/                 # Raw Kubernetes manifests for Docker Desktop / Minikube
+│   └── helm/template/         # Helm chart (chatty) for EKS / cloud deployments
+├── diagrams/                  # Architecture diagrams
+├── docker-compose.yml         # Local infrastructure (Postgres, Redis, DynamoDB Local, ElasticMQ)
+├── nest-cli.json              # NestJS monorepo configuration
+└── package.json
 ```
 
 ---
 
-## 🔧 Tech Stack
+## Tech Stack
 
-| Technology | Purpose |
-|------------|---------|
-| **NestJS v11** | Backend framework |
-| **PostgreSQL** | Database |
-| **TypeORM** | ORM |
-| **Socket.IO** | Real-time communication |
-| **Passport.js** | Authentication |
-| **JWT** | Token-based auth |
-| **Nodemailer** | Email service |
-| **AWS S3** | Image storage |
-| **Sharp** | Image processing |
-| **Docker** | Containerization |
-| **class-validator** | DTO validation |
+- **Framework:** NestJS 11 (Monorepo)
+- **Real-Time:** Socket.IO 4 + `@socket.io/redis-adapter`
+- **Databases:**
+  - **PostgreSQL 15** (via TypeORM) — chat messages
+  - **Amazon DynamoDB** (via AWS SDK v3) — user records
+- **Cache / Pub-Sub:** Redis 7 (Socket.IO multi-replica scaling + `deleted_users` set)
+- **Messaging:** Amazon SQS (local emulation via **ElasticMQ**)
+- **Email:** Nodemailer (SMTP)
+- **Container & Orchestration:** Docker, Kubernetes, Helm
+- **Validation:** `class-validator`, `class-transformer`
 
 ---
 
-## ☁️ AWS Services
+## Microservices & Shared Library
 
-| Service | Purpose |
-|---------|---------|
-| **EC2** | Application hosting |
-| **RDS (PostgreSQL)** | Managed database |
-| **S3** | File storage (profile photos) |
+### Chat Service (`apps/chat`)
 
-> For detailed AWS deployment instructions, see [AWS Deployment Guide](./aws/README.md)
+Default port: `3000` (from `PORT`, fallback `3000`). Uses `RedisIoAdapter` so multiple replicas broadcast Socket.IO events across pods via Redis Pub/Sub.
+
+- **REST Endpoints**
+  | Method | Path | Description |
+  | ------ | ---- | ----------- |
+  | `GET` | `/` | Health / hello check |
+  | `GET` | `/messages/sender/:userId1/receiver/:userId2` | Fetch message history between two users |
+
+- **WebSocket Gateway (`Socket.IO`, CORS `*`)**
+  - **Connection:** Reads user ID from handshake header `auth`. Rejects and disconnects users present in Redis `deleted_users` set. On success, joins room `user:<userId>`.
+  - **Event `sendMessage` (client → server):**
+    - Payload: `{ receiverId: string, content: string }`
+    - Verifies `receiverId` is not in Redis `deleted_users` (emits `error` with `{ message: 'Receiver is deleted' }` otherwise).
+    - Persists message in PostgreSQL and emits **`message_received`** to room `user:<receiverId>`.
+
+- **Database Schema (`Message` entity — PostgreSQL)**
+  - Indexed on `(senderId, receiverId)`
+  - Fields: `id` (auto-increment PK), `content`, `senderId`, `receiverId`, `createdAt`, `status` (`sent` | `delivered` | `read` | `deleted`, default `sent`)
+
+- **SQS Consumer**
+  - Listens on `CHAT_QUEUE`. On `USER_DELETED`, updates all messages where `senderId = id` or `receiverId = id` to `status = "deleted"`.
+
+### Users Service (`apps/users`)
+
+Port: `PORT` env var (required via `getOrThrow`; configured as `3001` in Kubernetes/Helm). Global `ValidationPipe` enabled (`whitelist: true`, `forbidNonWhitelisted: true`, `transform: true`).
+
+- **REST Endpoints**
+  | Method | Path | Description |
+  | ------ | ---- | ----------- |
+  | `GET` | `/` | List all users (DynamoDB `Scan`) |
+  | `GET` | `/:id` | Get user by ID (`404` if not found) |
+  | `POST` | `/` | Create user (`email`, `name`, optional `createdAt`; `id` is generated UUID; rejects duplicate emails via `EmailIndex` GSI) |
+  | `DELETE` | `/:id` | Mark user deleted in Redis (`deleted_users`), remove from DynamoDB, and publish `USER_DELETED` to both notification and chat queues |
+
+- **DynamoDB Table Schema (`Users`)**
+  - Definition: [apps/users/src/user-table.json](apps/users/src/user-table.json)
+  - Primary Key: `id` (`S`, `HASH`)
+  - Global Secondary Index: `EmailIndex` with partition key `email` (`S`, `HASH`), projection `ALL`
+  - Billing mode: `PAY_PER_REQUEST`
+
+### Notifications Service (`apps/notifications`)
+
+Port: `process.env.port ?? 3000` (configured as `3002` in Kubernetes/Helm). No HTTP routes — operates as an SQS consumer worker using Nodemailer.
+
+- **Handled Events (on `NOTIFICATION_QUEUE`)**
+  - `USER_CREATED`: Sends welcome email to `data.email` with `data.welcomeMessage`.
+  - `USER_DELETED`: Sends account deletion confirmation email to `data.email` with `data.farewellMessage`.
+
+### Shared Library (`libs/lib`)
+
+Imported as `@app/lib`:
+
+- **`RedisModule` / `RedisService` / `RedisIoAdapter`**: Manages Redis `pubClient` and `subClient` connections (`REDIS_URL`), provides the Socket.IO Redis adapter, and exposes `markUserAsDeleted(userId)` / `isUserDeleted(userId)` backed by the `deleted_users` Redis set.
+- **`SqsModule`**: Dynamic module with `SqsModule.registerProducer()` and `SqsModule.registerConsumer()`.
+- **`SqsProducerService`**: Sends `{ eventType, data, timestamp }` JSON payloads to a named queue looked up in `AWS_SQS_QUEUES`.
+- **`SqsConsumerService`**: Long-polls every queue in `AWS_SQS_QUEUES` (`MaxNumberOfMessages: 10`, `WaitTimeSeconds: 10`, `VisibilityTimeout: 40`), invokes the handler, and deletes processed messages on success.
 
 ---
 
-## ⚙️ Environment Variables
+## Event-Driven Workflows (SQS)
 
-Create a `.env` file in the root directory with the following variables:
+Standard SQS payload envelope (`SqsMessagePayload`):
 
-```env
-# Server
-PORT=8000
-NODE_ENV=development
-
-# Database
-DB_NAME=your_database_name
-DB_USERNAME=postgres
-DB_PASS=your_password
-DB_PORT=5432
-DB_HOST=localhost
-
-# JWT
-JWT_SECRET=your_jwt_secret_key
-
-# Email (SMTP)
-EMAIL_HOST=smtp.example.com
-EMAIL_PORT=587
-EMAIL_USERNAME=your_email@example.com
-EMAIL_PASSWORD=your_email_password
-EMAIL_ADMIN=admin@example.com
-
-# AWS S3
-AWS_REGION=us-east-1
-AWS_ACCESS_KEY_ID=your_access_key_id
-AWS_SECRET_ACCESS_KEY=your_secret_access_key
-AWS_S3_BUCKET=your_bucket_name
-
-# Google OAuth
-GOOGLE_CLIENT_ID=your_google_client_id
-GOOGLE_CLIENT_SECRET=your_google_client_secret
-GOOGLE_CALLBACK_URL=http://localhost:8000/auth/oauth/google
+```json
+{
+  "eventType": "USER_CREATED | USER_DELETED",
+  "data": {},
+  "timestamp": "2026-01-01T00:00:00.000Z"
+}
 ```
 
+| Event | Producer | Queue(s) | Consumer(s) | Action |
+| ----- | -------- | -------- | ----------- | ------ |
+| `USER_CREATED` | `users` | `NOTIFICATION_QUEUE` | `notifications` | Send welcome email |
+| `USER_DELETED` | `users` | `NOTIFICATION_QUEUE`, `CHAT_QUEUE` | `notifications`, `chat` | Send farewell email; mark user's chat messages as `deleted` |
+
 ---
 
-## 🧑‍💻 Running the App Locally
+## Prerequisites
 
-### Prerequisites
-- Node.js v18+
-- PostgreSQL 15+
+- **Node.js** (20+ recommended; Dockerfiles use `node:24-alpine`) & **npm**
+- **Docker** & **Docker Compose** (for local infrastructure / image builds)
+- **Kubernetes** (Docker Desktop or Minikube) with **NGINX Ingress Controller** (for `k8s/local`)
+- **Helm 3** (for `k8s/helm/template`)
 
-### Steps
+---
 
-1. **Install dependencies**
+## Environment Variables
+
+Each service loads `.env` from the repository root and its own `apps/<service>/.env`.
+
+### Shared
+
+| Variable | Description | Example |
+| -------- | ----------- | ------- |
+| `AWS_REGION` | AWS region for SDK clients | `us-east-1` |
+| `AWS_ACCESS_KEY_ID` | AWS credentials (use `test` locally) | `test` |
+| `AWS_SECRET_ACCESS_KEY` | AWS credentials (use `test` locally) | `test` |
+| `AWS_SQS_QUEUES` | JSON map of logical queue name to queue URL | `{"NOTIFICATION_QUEUE":"http://sqs:9324/000000000000/notification-queue","CHAT_QUEUE":"http://sqs:9324/000000000000/chat-queue"}` |
+| `REDIS_URL` | Redis connection URL | `redis://localhost:6379` |
+
+### `apps/chat`
+
+| Variable | Description | Example |
+| -------- | ----------- | ------- |
+| `PORT` | HTTP / WebSocket listen port | `3000` |
+| `DB_HOST` | PostgreSQL host | `localhost` |
+| `DB_PORT` | PostgreSQL port | `5432` |
+| `DB_NAME` | PostgreSQL database name | `chat_app` |
+| `DB_USERNAME` | PostgreSQL user | `chat_user` |
+| `DB_PASSWORD` | PostgreSQL password | `your-password` |
+
+### `apps/users`
+
+| Variable | Description | Example |
+| -------- | ----------- | ------- |
+| `PORT` | HTTP listen port (required) | `3001` |
+| `DYNAMODB_USER_TABLE` | DynamoDB table name | `Users` |
+| `AWS_SQS_NOTIFICATION_QUEUE` | Queue key for notification events | `NOTIFICATION_QUEUE` |
+| `AWS_CHAT_QUEUE_NAME` | Queue key for chat events | `CHAT_QUEUE` |
+
+### `apps/notifications`
+
+| Variable | Description | Example |
+| -------- | ----------- | ------- |
+| `port` | HTTP listen port (optional, default `3000`) | `3002` |
+| `SMTP_HOST` | SMTP server host | `sandbox.smtp.mailtrap.io` |
+| `SMTP_PORT` | SMTP server port | `2525` |
+| `SMTP_USER` | SMTP username | `your-mailtrap-user` |
+| `SMTP_PASS` | SMTP password | `your-mailtrap-password` |
+| `SMTP_FROM` | Sender address | `no-reply@example.com` |
+
+---
+
+## Running Locally (Development)
+
+1. **Install dependencies:**
+
    ```bash
    npm install
    ```
 
-2. **Set up PostgreSQL**
-   - Create a database matching your `DB_NAME` env variable
-   - Or use Docker (see below)
+2. **Start local backing services** (PostgreSQL, Redis, DynamoDB Local, ElasticMQ):
 
-3. **Configure environment**
-   - Copy `.env.example` to `.env`
-   - Fill in your configuration values
-
-4. **Start the development server**
    ```bash
-   npm run start:dev
+   docker compose up -d db redis dynamodb sqs
    ```
 
-5. **Access the API**
+   - PostgreSQL: `localhost:5432`
+   - Redis: `localhost:6379`
+   - DynamoDB Local: `localhost:8000`
+   - ElasticMQ (SQS API): `localhost:9324` (UI dashboard: `localhost:9325`)
+
+3. **Create the `Users` DynamoDB table** (using [apps/users/src/user-table.json](apps/users/src/user-table.json)):
+
+   ```bash
+   aws dynamodb create-table \
+     --cli-input-json file://apps/users/src/user-table.json \
+     --endpoint-url http://localhost:8000 \
+     --region us-east-1
    ```
-   http://localhost:8000
+
+4. **Configure `.env` files** for each service (`apps/chat/.env`, `apps/users/.env`, `apps/notifications/.env`).
+
+5. **Run each microservice** in separate terminals:
+
+   ```bash
+   npx nest start chat --watch
+   npx nest start users --watch
+   npx nest start notifications --watch
    ```
 
 ---
 
-## 🐳 Running with Docker
+## Running on Local Kubernetes (`k8s/local`)
 
-### Using Make commands
+All resources deploy into the `chatty` namespace.
+
+1. **Build local Docker images** (manifests use `imagePullPolicy: Never`):
+
+   ```bash
+   docker build -f apps/chat/Dockerfile -t chat:latest .
+   docker build -f apps/users/Dockerfile -t users:latest .
+   docker build -f apps/notifications/Dockerfile -t notifications:latest .
+   ```
+
+   Ensure `postgres:15.1-alpine`, `redis:7.2-alpine`, `amazon/dynamodb-local:latest`, and `softwaremill/elasticmq-native:latest` are available locally as well (e.g., pulled or loaded into Minikube).
+
+2. **Create secrets from `.env`:**
+
+   ```bash
+   cp k8s/local/.env.example k8s/local/.env
+   # Edit k8s/local/.env with your POSTGRES_* and SMTP_* values
+   bash k8s/local/create-secrets.sh
+   ```
+
+3. **Apply manifests:**
+
+   ```bash
+   kubectl apply -f k8s/local/namespace.yaml
+   kubectl apply -f k8s/local/config.yaml
+   kubectl apply -f k8s/local/db.yaml
+   kubectl apply -f k8s/local/redis.yaml
+   kubectl apply -f k8s/local/dynamodb.yaml
+   kubectl apply -f k8s/local/sqs.yaml
+   kubectl apply -f k8s/local/workload.yaml
+   kubectl apply -f k8s/local/services.yaml
+   kubectl apply -f k8s/local/ingress.yaml
+   ```
+
+   - `workload.yaml` runs **3 replicas** of `chat` (connected through Redis), 1 replica of `users`, and 1 replica of `notifications`.
+   - `dynamodb.yaml` includes a `dynamodb-init` Job that waits for DynamoDB and creates the `Users` table with `EmailIndex`.
+
+4. **Map local hostnames** in your hosts file:
+
+   ```text
+   127.0.0.1 chat.local
+   127.0.0.1 users.local
+   ```
+
+---
+
+## Deploying with Helm (`k8s/helm/template`)
+
+The Helm chart `chatty` is located at [k8s/helm/template](k8s/helm/template).
+
+1. Create a gitignored overrides file `k8s/helm/values-dev.yaml`:
+
+   ```yaml
+   aws:
+     accountId: "123456789012"
+     region: us-east-1
+     resourcePrefix: myapp-dev
+   redis:
+     host: <elasticache-endpoint>
+     port: 6379
+   database:
+     host: <rds-endpoint>
+     port: 5432
+     name: chat_app
+   ```
+
+2. Render manifests to verify (PowerShell example from [k8s/local/README.md](k8s/local/README.md)):
+
+   ```powershell
+   helm template chatty .\k8s\helm\template -n chatty -f .\k8s\helm\values-dev.yaml | Set-Content -Encoding utf8 generated.yaml
+   ```
+
+3. Install or upgrade on your cluster:
+
+   ```bash
+   helm upgrade --install chatty ./k8s/helm/template -n chatty --create-namespace -f ./k8s/helm/values-dev.yaml
+   ```
+
+---
+
+## Docker Builds
+
+Build individual service images from the repository root:
 
 ```bash
-# Build Docker images
-make build
-
-# Start all containers (API + PostgreSQL)
-make up
-
-# Stop all containers
-make down
-
-# View logs
-make logs
+docker build -f apps/chat/Dockerfile -t chat:latest .
+docker build -f apps/users/Dockerfile -t users:latest .
+docker build -f apps/notifications/Dockerfile -t notifications:latest .
 ```
 
-### Using Docker Compose directly
+---
+
+## Scripts & Testing
 
 ```bash
-# Build and start
-docker compose up --build
+# Build default project (chat) or specific app
+npm run build
+npx nest build users
+npx nest build notifications
 
-# Run in detached mode
-docker compose up -d
+# Format & lint
+npm run format
+npm run lint
 
-# Stop
-docker compose down
-```
+# Unit tests
+npm test
+npm run test:watch
+npm run test:cov
 
-### Docker Services
-
-| Service | Container Name | Port | Description |
-|---------|---------------|------|-------------|
-| `api` | nest-api | 8000 | NestJS application |
-| `db` | postgres-db | 5432 | PostgreSQL database |
-
----
-
-## 📚 API Documentation
-
-### 🔐 Authentication (`/auth`)
-
-| Method | Endpoint | Description | Auth Required |
-|--------|----------|-------------|---------------|
-| `POST` | `/auth/signup` | Register a new user | ❌ |
-| `POST` | `/auth/login` | Login with username/email + password | ❌ |
-| `POST` | `/auth/confirm` | Request email confirmation OTP | ✅ (not confirmed) |
-| `POST` | `/auth/confirm/email` | Confirm email with OTP | ✅ (not confirmed) |
-| `POST` | `/auth/updatePassword` | Update password (authenticated) | ✅ (confirmed) |
-| `POST` | `/auth/forgetPassword` | Request password reset email | ❌ |
-| `POST` | `/auth/resetPassword/:token` | Reset password with token | ❌ |
-| `GET` | `/auth/google` | Initiate Google OAuth | ❌ |
-| `GET` | `/auth/oauth/google` | Google OAuth callback | ❌ |
-
-#### Request/Response Examples
-
-**Signup**
-```json
-// POST /auth/signup
-// Request Body:
-{
-  "name": "John Doe",
-  "username": "johndoe",
-  "email": "john@example.com",
-  "password": "SecurePassword123"
-}
-
-// Response: User object (password excluded)
-{
-  "id": 1,
-  "name": "John Doe",
-  "username": "johndoe",
-  "email": "john@example.com",
-  "confirmEmail": false,
-  "role": "user",
-  "state": "OFFLINE",
-  "profileImage": "default",
-  "createdAt": "2024-01-01T00:00:00.000Z"
-}
-// + JWT cookie set
-```
-
-**Login**
-```json
-// POST /auth/login
-// Request Body (with email):
-{
-  "email": "john@example.com",
-  "password": "SecurePassword123"
-}
-
-// OR with username:
-{
-  "username": "johndoe",
-  "password": "SecurePassword123"
-}
-
-// Response: User object + JWT cookie
-```
-
-**Confirm Email**
-```json
-// POST /auth/confirm
-// Sends OTP to user's email
-
-// POST /auth/confirm/email
-// Request Body:
-{
-  "otp": "123456"
-}
-```
-
-**Password Reset Flow**
-```json
-// Step 1: Request reset email
-// POST /auth/forgetPassword
-{
-  "email": "john@example.com"
-}
-
-// Step 2: Reset with token from email
-// POST /auth/resetPassword/:token
-{
-  "password": "NewSecurePassword123"
-}
+# End-to-end tests (chat)
+npm run test:e2e
 ```
 
 ---
 
-### 👤 Users (`/user`)
+## Known Branch Notes
 
-| Method | Endpoint | Description | Auth Required |
-|--------|----------|-------------|---------------|
-| `GET` | `/user` | Get all users (Admin only) | ✅ Admin |
-| `GET` | `/user/:id` | Get user by ID | ✅ |
-| `PATCH` | `/user` | Update current user profile | ✅ |
-| `DELETE` | `/user/:id` | Delete user (Admin only) | ✅ Admin |
-| `PATCH` | `/user/photo/upload` | Upload profile photo | ✅ |
+- **`docker-compose.yml`:** The `api` service still points to the legacy `./src/Dockerfile` and maps host port `8000:8000` (which collides with `dynamodb`). Use `docker compose up -d db redis dynamodb sqs` to run only the backing services.
+- **Local AWS endpoints:** `apps/users/src/dynamodb/dynamodb.module.ts`, `SqsProducerService`, and `SqsConsumerService` currently pass `{ region }` to the AWS SDK v3 clients without reading `DYNAMODB_ENDPOINT` or `AWS_SQS_ENDPOINT`. When targeting DynamoDB Local or ElasticMQ instead of AWS, pass `endpoint` in those client configs.
+- **PostgreSQL SSL:** `apps/chat/src/app.module.ts` enables `ssl: { rejectUnauthorized: false }` for TypeORM (suitable for RDS; disable if connecting to a local Postgres container without SSL).
+- **`apps/notifications` port env var:** `apps/notifications/src/main.ts` reads lowercase `process.env.port` (not `PORT`).
 
-#### Request/Response Examples
-
-**Update User**
-```json
-// PATCH /user
-// Request Body (all fields optional):
-{
-  "name": "John Updated",
-  "username": "johnupdated",
-  "email": "johnupdated@example.com"
-}
-```
-
-**Upload Photo**
-```
-// PATCH /user/photo/upload
-// Content-Type: multipart/form-data
-// Field name: "photo"
-// Accepts: image files (will be resized to 512x512)
-```
-
----
-
-### 💬 Messages (`/messages`)
-
-| Method | Endpoint | Description | Auth Required |
-|--------|----------|-------------|---------------|
-| `GET` | `/messages/:id` | Get message by ID | ✅ |
-| `GET` | `/messages/conversation/:receiverId` | Get conversation with user | ✅ |
-| `GET` | `/messages/unread/count` | Get unread message count | ✅ |
-
-#### Query Parameters for Conversation
-- `page` (default: 1) - Page number
-- `limit` (default: 50) - Messages per page
-
-#### Response Example
-```json
-// GET /messages/conversation/2?page=1&limit=20
-[
-  {
-    "id": 1,
-    "content": "Hello!",
-    "senderId": 1,
-    "receiverId": 2,
-    "status": "read",
-    "createdAt": "2024-01-01T10:00:00.000Z",
-    "senderName": "John Doe",
-    "senderUsername": "johndoe",
-    "receiverName": "Jane Doe",
-    "receiverUsername": "janedoe"
-  }
-]
-```
-
----
-
-### 👥 Friends (`/friends`)
-
-| Method | Endpoint | Description | Auth Required |
-|--------|----------|-------------|---------------|
-| `GET` | `/friends` | Get all friends (returns list of friend IDs) | ✅ |
-| `DELETE` | `/friends/delete/:id` | Remove a friend | ✅ |
-
----
-
-### 📨 Friend Requests (`/friend-request`)
-
-| Method | Endpoint | Description | Auth Required |
-|--------|----------|-------------|---------------|
-| `GET` | `/friend-request/sent` | Get sent friend requests (pending) | ✅ |
-| `GET` | `/friend-request/received` | Get received friend requests (pending) | ✅ |
-
----
-
-### 🔔 Notifications (`/notifications`)
-
-| Method | Endpoint | Description | Auth Required |
-|--------|----------|-------------|---------------|
-| `GET` | `/notifications` | Get all notifications (paginated) | ✅ |
-
-#### Query Parameters
-- `page` (default: 1)
-- `limit` (default: 5)
-
-#### Response Example
-```json
-[
-  {
-    "id": 1,
-    "type": "message",
-    "contentId": 15,
-    "emitter": 2,
-    "createdAt": "2024-01-01T10:00:00.000Z"
-  },
-  {
-    "id": 2,
-    "type": "friend_request",
-    "contentId": 3,
-    "emitter": 5,
-    "createdAt": "2024-01-01T11:00:00.000Z"
-  }
-]
-```
-
----
-
-## 🔌 WebSocket Events
-
-### Connection
-
-Connect to the WebSocket server at namespace `/real-time`:
-
-```javascript
-const socket = io('http://localhost:8000/real-time', {
-  auth: {
-    token: 'your_jwt_token'
-  }
-});
-```
-
-### Authentication Options
-
-Include JWT token in one of these ways:
-- `socket.handshake.auth.token` (recommended)
-- `socket.handshake.query.token`
-- `socket.handshake.headers.authorization` (Bearer token)
-
-### Client → Server Events
-
-| Event | Payload | Description |
-|-------|---------|-------------|
-| `chat-send-message` | `{ receiverId: number, content: string }` | Send a message to a user (must be friends) |
-| `chat-enterChat` | `{ senderId: number }` | Enter a chat (marks messages as read) |
-| `notification-read` | - | Mark all notifications as read |
-| `send-friend-request` | `{ userId: number }` | Send a friend request |
-| `answer-friend-request` | `{ friendRequestId: number, newStatus: 'ACCEPTED' \| 'REJECTED' }` | Accept/reject friend request |
-
-### Server → Client Events
-
-| Event | Payload | Description |
-|-------|---------|-------------|
-| `notification` | `NotificationObject[]` | Notifications on connect + new notifications |
-| `user-online` | `{ id, username, Image, email }` | User came online |
-| `user-offline` | `{ userId, username }` | User went offline |
-| `chat-new-message` | `MessageObject` | New message received |
-| `chat-message-sent` | `MessageObject, senderId, receiverId` | Message sent confirmation |
-| `chat-message-seen` | `{ id, name, username }` | Your messages were seen by receiver |
-
-### WebSocket Usage Examples
-
-```javascript
-// Connect with authentication
-const socket = io('http://localhost:8000/real-time', {
-  auth: { token: jwtToken }
-});
-
-// Listen for connection events
-socket.on('connect', () => {
-  console.log('Connected!');
-});
-
-// Receive notifications on connect
-socket.on('notification', (notifications) => {
-  console.log('Unread notifications:', notifications);
-});
-
-// Listen for new messages
-socket.on('chat-new-message', (message) => {
-  console.log('New message:', message);
-});
-
-// Listen for user online status
-socket.on('user-online', (user) => {
-  console.log(`${user.username} is now online`);
-});
-
-socket.on('user-offline', (user) => {
-  console.log(`${user.username} went offline`);
-});
-
-// Send a message
-socket.emit('chat-send-message', {
-  receiverId: 2,
-  content: 'Hello there!'
-});
-
-// Enter a chat (marks messages as read)
-socket.emit('chat-enterChat', { senderId: 2 });
-
-// Listen for message seen confirmation
-socket.on('chat-message-seen', (user) => {
-  console.log(`${user.username} has seen your messages`);
-});
-
-// Send friend request
-socket.emit('send-friend-request', { userId: 5 });
-
-// Answer friend request
-socket.emit('answer-friend-request', {
-  friendRequestId: 3,
-  newStatus: 'ACCEPTED' // or 'REJECTED'
-});
-
-// Mark all notifications as read
-socket.emit('notification-read');
-```
-
----
-
-## 🗃️ Database Schema
-
-### User Entity
-| Field | Type | Description |
-|-------|------|-------------|
-| `id` | number | Primary key (auto-increment) |
-| `name` | string | User's display name |
-| `email` | string | Unique email address |
-| `username` | string | Unique username |
-| `password` | string | Bcrypt hashed password |
-| `confirmEmail` | boolean | Email verified status (default: false) |
-| `role` | enum | `admin` or `user` (default: user) |
-| `state` | enum | `ONLINE` or `OFFLINE` (default: OFFLINE) |
-| `profileImage` | string | Profile photo URL (default: 'default') |
-| `OTP` | string | Email verification OTP (nullable) |
-| `OTPExpiresAt` | Date | OTP expiration timestamp (nullable) |
-| `passwordResetToken` | string | Hashed password reset token (nullable) |
-| `passwordResetTokenExpiresAt` | Date | Reset token expiration (nullable) |
-| `passwordChangedAt` | Date | Last password change (nullable) |
-| `createdAt` | Date | Account creation timestamp |
-
-### Message Entity
-| Field | Type | Description |
-|-------|------|-------------|
-| `id` | number | Primary key |
-| `content` | text | Message content |
-| `senderId` | number | Sender user ID (FK → User) |
-| `receiverId` | number | Receiver user ID (FK → User) |
-| `status` | enum | `sent`, `delivered`, `read` |
-| `createdAt` | Date | Message timestamp |
-| `deliveredAt` | Date | Delivery timestamp (nullable) |
-| `readAt` | Date | Read timestamp (nullable) |
-
-**Indexes:** `(senderId, receiverId)`
-
-### Friend Entity
-| Field | Type | Description |
-|-------|------|-------------|
-| `id` | number | Primary key |
-| `user1Id` | number | First user ID (FK → User) - always smaller |
-| `user2Id` | number | Second user ID (FK → User) - always larger |
-| `createdAt` | Date | Friendship creation date |
-
-**Constraints:**
-- Unique: `(user1Id, user2Id)`
-- BeforeInsert hook ensures `user1Id < user2Id`
-
-### Friend Request Entity
-| Field | Type | Description |
-|-------|------|-------------|
-| `id` | number | Primary key |
-| `senderId` | number | Request sender ID (FK → User) |
-| `receiverId` | number | Request receiver ID (FK → User) |
-| `status` | enum | `PENDING`, `ACCEPTED`, `REJECTED` |
-| `createdAt` | Date | Request timestamp |
-
-**Constraints:**
-- Unique: `(senderId, receiverId)`
-- Index: `receiverId`
-
-### Notification Entity
-| Field | Type | Description |
-|-------|------|-------------|
-| `id` | number | Primary key |
-| `senderId` | number | Notification emitter ID (FK → User) |
-| `receiverId` | number | Notification receiver ID (FK → User) |
-| `type` | enum | `message`, `friend_request`, `friend` |
-| `contentId` | number | Related entity ID (message/request/friend) |
-| `status` | enum | `sent`, `delivered`, `read` |
-| `createdAt` | Date | Notification timestamp |
-
-**Indexes:** `(senderId, receiverId)`
-
----
-
-## 🔄 Application Flows
-
-### Message Status Flow
-```
-1. SENT     → Message created, receiver is OFFLINE
-2. DELIVERED → Receiver came ONLINE (or was already online)
-3. READ     → Receiver entered the chat (chat-enterChat event)
-```
-
-### Friend Request Flow
-```
-1. User A sends friend request to User B (send-friend-request event)
-2. User B receives notification
-3. User B accepts/rejects (answer-friend-request event)
-4. If accepted:
-   - Friend relationship created
-   - User A receives NEW_FRIEND notification
-   - Both can now send messages to each other
-```
-
-### Authentication Flow
-```
-1. User signs up → Receives JWT cookie
-2. User must confirm email (OTP sent via email)
-3. Once confirmed, can access protected routes
-4. JWT valid for 1 hour
-```
-
-### Password Reset Flow
-```
-1. User requests reset (forgetPassword endpoint)
-2. Email sent with reset link containing token
-3. Token valid for 30 minutes
-4. User submits new password with token
-5. Password updated, email auto-confirmed
-```
-
----
-
-## 🔒 Security Features
-
-### Password Security
-- **Bcrypt hashing** with 12 salt rounds
-- Password not returned in API responses (serialization interceptor)
-
-### JWT Authentication
-- 1-hour token expiration
-- HTTP-only cookies for web clients
-- Secure flag in production
-- Token verification on WebSocket connection
-
-### Email Verification
-- 6-digit OTP
-- 1-hour OTP expiration
-- Required for sensitive operations
-
-### Password Reset
-- Cryptographically secure random token
-- SHA-256 hashed storage
-- 30-minute token expiration
-- Token invalidated after use
-
-### Input Validation
-- class-validator decorators on all DTOs
-- Whitelist mode (strips unknown properties)
-- Transform mode for type coercion
-
-### Role-based Access Control
-- `@ROLES()` decorator for role requirements
-- `IsAdminGuard` for admin-only routes
-- Users cannot delete other admins
-
-### WebSocket Security
-- JWT verification middleware
-- Single connection per user enforced
-- Exception filters for proper error handling
-
----
-
-## 🏗️ Architecture Notes
-
-### Real-time Architecture
-- Single WebSocket gateway handles all real-time events
-- User connection map tracks online users by user ID → socket ID
-- On connect: deliver pending messages/notifications
-- On disconnect: mark user offline, notify others
-
-### Database Design
-- TypeORM with PostgreSQL
-- `synchronize: true` for development (creates tables automatically)
-- Eager loading on relations for messages and notifications
-- Cascade delete on user relations
-
----
-
-## 🚧 Known Limitations & TODOs
-
-1. **Single Server**: WebSocket connections are not distributed (consider Redis adapter for scaling)
-2. **No Pagination on Friends**: Friends endpoint returns all friend IDs
-3. **Notification Content**: Only stores `contentId`, client must fetch full content
-4. **No Message Editing/Deletion**: Messages are permanent once sent
-5. **No Group Chats**: Only 1-to-1 messaging supported
-6. **No Typing Indicators**: Could be added via WebSocket events
-7. **No Message Attachments**: Only text messages supported
-
----
-
-## 📧 Support
-
-For questions or issues, please open a GitHub issue.
